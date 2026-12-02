@@ -258,6 +258,8 @@ func NewRouter(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus, analytics
 }
 
 type RouterOptions struct {
+	LocalWorkflowFile        string
+	LocalWorkflowWorkspaceID string
 	// AgentSecrets seals agent env / args / MCP config at rest. Nil keeps
 	// plaintext storage; main loads it with loadAgentSecrets.
 	AgentSecrets        *agentsecret.Codec
@@ -477,6 +479,8 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	origins := allowedOrigins()
 
 	signupConfig := handler.Config{
+		LocalWorkflowFile:              opts.LocalWorkflowFile,
+		LocalWorkflowWorkspaceID:       opts.LocalWorkflowWorkspaceID,
 		AllowSignup:                    os.Getenv("ALLOW_SIGNUP") != "false",
 		AllowedEmails:                  splitAndTrim(os.Getenv("ALLOWED_EMAILS")),
 		AllowedEmailDomains:            splitAndTrim(os.Getenv("ALLOWED_EMAIL_DOMAINS")),
@@ -1888,6 +1892,18 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 			r.Post("/hooks/{key}", h.InvokePluginHook)
 		})
 	})
+
+	// The operator's workflow ledger is readable only from its configured workspace.
+	if signupConfig.LocalWorkflowFile != "" {
+		r.With(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Cache-Control", "no-store")
+				next.ServeHTTP(w, r)
+			})
+		}, middleware.Auth(queries, patCache, cfSigner), handler.RequireHumanActor,
+			middleware.RequireWorkspaceMemberForID(queries, signupConfig.LocalWorkflowWorkspaceID),
+		).Get("/api/local-workflow", h.GetLocalWorkflow)
+	}
 
 	r.Group(func(r chi.Router) {
 		r.Use(middleware.Auth(queries, patCache, cfSigner))

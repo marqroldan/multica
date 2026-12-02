@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -33,6 +34,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/scheduler"
 	"github.com/multica-ai/multica/server/internal/selfhosttelemetry"
 	"github.com/multica-ai/multica/server/internal/service"
+	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/featureflag"
 	"github.com/multica-ai/multica/server/pkg/llm"
@@ -324,6 +326,12 @@ func newMainHTTPServer(addr string, handler http.Handler) *http.Server {
 
 func main() {
 	logger.Init()
+	localWorkflowFile := os.Getenv("MULTICA_LOCAL_WORKFLOW_FILE")
+	localWorkflowWorkspaceID := os.Getenv("MULTICA_LOCAL_WORKFLOW_WORKSPACE_ID")
+	if err := handler.ValidateLocalWorkflowConfig(localWorkflowFile, localWorkflowWorkspaceID); err != nil {
+		slog.Error("refusing to start: invalid local workflow configuration", "configuration_error", err)
+		os.Exit(1)
+	}
 	if res, err := processhardening.Apply(os.Getenv); err != nil {
 		slog.Error("refusing to start: " + err.Error() + "; set " + processhardening.EnvAllowDump + "=true to skip")
 		os.Exit(1)
@@ -407,6 +415,16 @@ func main() {
 		stopStartup()
 		slog.Error("unable to ping database", "error", err)
 		os.Exit(1)
+	}
+	if localWorkflowWorkspaceID != "" {
+		lookupCtx, cancel := context.WithTimeout(startupCtx, startupSettings.ConnectTimeout)
+		_, err := db.New(pool).GetWorkspace(lookupCtx, util.MustParseUUID(localWorkflowWorkspaceID))
+		cancel()
+		if err != nil {
+			stopStartup()
+			slog.Error("refusing to start: unable to resolve MULTICA_LOCAL_WORKFLOW_WORKSPACE_ID in the primary database", "error", err)
+			os.Exit(1)
+		}
 	}
 	stopStartup()
 	slog.Info("connected to database")
@@ -703,21 +721,23 @@ func main() {
 	}
 
 	r, h := NewRouterWithOptions(pool, hub, bus, analyticsClient, storeRedis, RouterOptions{
-		AgentSecrets:        agentSecrets,
-		InboxReadMetrics:    inboxReadMetrics,
-		HTTPMetrics:         httpMetrics,
-		BusinessMetrics:     businessMetrics,
-		ChannelLeaseMetrics: channelLeaseMetrics,
-		ChannelLeaseRedis:   channelLeaseRedis,
-		WecomMetrics:        wecomMetrics,
-		DaemonHub:           daemonHub,
-		DaemonWakeup:        daemonWakeup,
-		WecomSenders:        wecomSenders,
-		WecomRelayOutbound:  wecomRelayOutbound,
-		FeatureFlags:        flags,
-		HeartbeatScheduler:  heartbeatScheduler,
-		LLMMaxRetries:       llmMaxRetries,
-		LLMDisableThinking:  llmDisableThinking,
+		LocalWorkflowFile:        localWorkflowFile,
+		LocalWorkflowWorkspaceID: localWorkflowWorkspaceID,
+		AgentSecrets:             agentSecrets,
+		InboxReadMetrics:         inboxReadMetrics,
+		HTTPMetrics:              httpMetrics,
+		BusinessMetrics:          businessMetrics,
+		ChannelLeaseMetrics:      channelLeaseMetrics,
+		ChannelLeaseRedis:        channelLeaseRedis,
+		WecomMetrics:             wecomMetrics,
+		DaemonHub:                daemonHub,
+		DaemonWakeup:             daemonWakeup,
+		WecomSenders:             wecomSenders,
+		WecomRelayOutbound:       wecomRelayOutbound,
+		FeatureFlags:             flags,
+		HeartbeatScheduler:       heartbeatScheduler,
+		LLMMaxRetries:            llmMaxRetries,
+		LLMDisableThinking:       llmDisableThinking,
 	})
 	// member_delegation_day exists only for self-host telemetry; DO_NOT_TRACK
 	// stops writing it as well as sending the snapshot.
@@ -737,7 +757,7 @@ func main() {
 	// the scheduler's Run goroutine starts so the field write is race-free.
 	heartbeatScheduler.RecoveryNotifier = h
 
-	srv := newMainHTTPServer(":"+port, r)
+	srv := newMainHTTPServer(net.JoinHostPort(os.Getenv("MULTICA_LISTEN_HOST"), port), r)
 	collabCallbackServer := newCollabCallbackServer(h, os.Getenv("COLLAB_CALLBACK_ADDR"))
 	profilingServer := profiling.NewServer()
 	maintenanceServer, maintenanceErr := maintenance.NewServer(os.Getenv("MAINTENANCE_PORT"), maintenance.NewService(pool, maintenance.StatusCategory{}))

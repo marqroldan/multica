@@ -507,8 +507,11 @@ func (h *Handler) fillDuplicateOf(ctx context.Context, wsID pgtype.UUID, resp *I
 	}
 }
 
+func issueIdentifier(prefix string, number int32) string {
+	return prefix + "-" + strconv.Itoa(int(number))
+}
+
 func issueToResponse(i db.Issue, issuePrefix string) IssueResponse {
-	identifier := issuePrefix + "-" + strconv.Itoa(int(i.Number))
 	// Built-ins map to public categories without a catalog lookup. A custom
 	// status is filled by endpoints that resolve the workspace catalog.
 	statusCategory := ""
@@ -519,7 +522,7 @@ func issueToResponse(i db.Issue, issuePrefix string) IssueResponse {
 		ID:                  uuidToString(i.ID),
 		WorkspaceID:         uuidToString(i.WorkspaceID),
 		Number:              i.Number,
-		Identifier:          identifier,
+		Identifier:          issueIdentifier(issuePrefix, i.Number),
 		Title:               i.Title,
 		Description:         textToPtr(i.Description),
 		Status:              i.Status,
@@ -3267,9 +3270,13 @@ func (r *CreateIssueRequest) UnmarshalJSON(data []byte) error {
 }
 
 func rejectDuplicateJSONKeys(data []byte) error {
+	return checkJSONKeys(data, nil, false)
+}
+
+func checkJSONKeys(data []byte, validKey func(string) bool, rejectNull bool) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
-	if err := rejectDuplicateJSONValue(decoder); err != nil {
+	if err := checkJSONValueKeys(decoder, validKey, rejectNull); err != nil {
 		return err
 	}
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
@@ -3281,10 +3288,13 @@ func rejectDuplicateJSONKeys(data []byte) error {
 	return nil
 }
 
-func rejectDuplicateJSONValue(decoder *json.Decoder) error {
+func checkJSONValueKeys(decoder *json.Decoder, validKey func(string) bool, rejectNull bool) error {
 	token, err := decoder.Token()
 	if err != nil {
 		return err
+	}
+	if token == nil && rejectNull {
+		return errors.New("null JSON value is not allowed")
 	}
 	delimiter, ok := token.(json.Delim)
 	if !ok {
@@ -3302,11 +3312,14 @@ func rejectDuplicateJSONValue(decoder *json.Decoder) error {
 			if !ok {
 				return errors.New("object key must be a string")
 			}
+			if validKey != nil && !validKey(key) {
+				return fmt.Errorf("invalid JSON key %q", key)
+			}
 			if _, duplicate := seen[key]; duplicate {
 				return fmt.Errorf("duplicate JSON key %q", key)
 			}
 			seen[key] = struct{}{}
-			if err := rejectDuplicateJSONValue(decoder); err != nil {
+			if err := checkJSONValueKeys(decoder, validKey, rejectNull); err != nil {
 				return err
 			}
 		}
@@ -3314,7 +3327,7 @@ func rejectDuplicateJSONValue(decoder *json.Decoder) error {
 		return err
 	case '[':
 		for decoder.More() {
-			if err := rejectDuplicateJSONValue(decoder); err != nil {
+			if err := checkJSONValueKeys(decoder, validKey, rejectNull); err != nil {
 				return err
 			}
 		}
@@ -4351,6 +4364,11 @@ func (h *Handler) UpdateIssue(w http.ResponseWriter, r *http.Request) {
 		// A project move remapped the status; guard the key actually written.
 		statusKeyForGuard = params.Status.String
 	}
+	finishGuard := h.newLocalWorkflowFinishGuard(prevIssue.WorkspaceID)
+	if hold := h.checkLocalWorkflowStatus(r.Context(), finishGuard, nil, prevIssue, statusKeyForGuard); hold != nil {
+		writeErrorCode(w, http.StatusConflict, hold.code, hold.message)
+		return
+	}
 	if touchedType || touchedID || handoff != nil {
 		if status, msg := h.validateAssigneePair(r.Context(), r, workspaceID, params.AssigneeType, params.AssigneeID); status != 0 {
 			writeError(w, status, msg)
@@ -5110,7 +5128,9 @@ func (h *Handler) BatchUpdateIssues(w http.ResponseWriter, r *http.Request) {
 	// `updated` count left out and why. (MUL-8882)
 	results := make([]batchIssueResult, 0, len(req.IssueIDs))
 	prefix := h.getIssuePrefix(r.Context(), wsUUID)
-	identifierOf := func(issue db.Issue) string { return prefix + "-" + strconv.Itoa(int(issue.Number)) }
+	identifierOf := func(issue db.Issue) string { return issueIdentifier(prefix, issue.Number) }
+	finishGuard := h.newLocalWorkflowFinishGuard(wsUUID)
+	finishResolver := issuestatus.NewResolver(wsUUID)
 	skip := func(issueID, identifier, code, message string) {
 		results = append(results, batchIssueResult{IssueID: issueID, Identifier: identifier, Outcome: batchOutcomeSkipped, Code: code, Message: message})
 	}
@@ -5305,6 +5325,10 @@ func (h *Handler) BatchUpdateIssues(w http.ResponseWriter, r *http.Request) {
 			}
 			if params.Status.Valid {
 				issueStatusGuard = params.Status.String
+			}
+			if hold := h.checkLocalWorkflowStatus(r.Context(), finishGuard, finishResolver, prevIssue, issueStatusGuard); hold != nil {
+				skip(issueID, identifier, hold.code, hold.message)
+				continue
 			}
 			if batchTouchedType || batchTouchedID || handoff != nil {
 				if status, msg := h.validateAssigneePair(r.Context(), r, workspaceID, params.AssigneeType, params.AssigneeID); status != 0 {

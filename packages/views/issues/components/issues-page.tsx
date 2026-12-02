@@ -1,5 +1,6 @@
 "use client";
 
+import type { ReactNode } from "react";
 import { ListTodo, MessageSquare, Plus } from "@multica/ui/icons";
 import { Button } from "@multica/ui/components/ui/button";
 import { useIssuesScope } from "@multica/core/issues/stores/issues-scope-store";
@@ -11,7 +12,7 @@ import { IssueViewHeader } from "../../issue-views/view-header";
 
 const WORKSPACE_BASE = { kind: "workspace" } as const;
 
-export function IssuesPage() {
+export function IssuesPage({ afterHeader }: { afterHeader?: ReactNode } = {}) {
   const { t } = useT("issues");
   const scope = useIssuesScope("issues");
   const startChat = useStartChatWithDraft();
@@ -22,7 +23,12 @@ export function IssuesPage() {
         scope={{ type: "workspace", actorKind: scope }}
         modes={["board", "list", "table", "swimlane"]}
         batchToolbar="list"
-        renderHeader={({ controller }) => <IssueViewHeader controller={controller} base={WORKSPACE_BASE} />}
+        renderHeader={({ controller }) => (
+          <>
+            <IssueViewHeader controller={controller} base={WORKSPACE_BASE} />
+            {afterHeader}
+          </>
+        )}
         renderEmpty={({ controller, canCreate }) => (
           <CollectionPageState
             icon={ListTodo}

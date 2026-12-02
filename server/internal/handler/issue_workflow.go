@@ -625,11 +625,59 @@ func writeMappingRequired(w http.ResponseWriter, plan workflowMappingPlan, msg s
 	})
 }
 
+// checkLocalWorkflowRemap detects a held destination before writing either the
+// workflow definition or any issue. remapIssues also checks the affected rows
+// to cover an issue entering a source column after this read.
+func checkLocalWorkflowRemap(ctx context.Context, tx pgx.Tx, wsUUID pgtype.UUID, projectIDs []pgtype.UUID, plan workflowMappingPlan, mapping map[string]string, catalog map[string]issueworkflow.CatalogEntry, guard *localWorkflowFinishGuard) error {
+	if guard == nil {
+		return nil
+	}
+	for _, req := range plan.Required {
+		category := catalog[mapping[req.StatusKey]].Category
+		if !terminalWorkflowCategory(category) {
+			continue
+		}
+		pending, err := guard.loadPending()
+		if err == nil && len(pending) == 0 {
+			continue
+		}
+		// A missing file means any issue in scope might have an open goal.
+		var pendingIDs []pgtype.UUID
+		for id := range pending {
+			pendingIDs = append(pendingIDs, id)
+		}
+		var issueID pgtype.UUID
+		err = tx.QueryRow(ctx, `SELECT id FROM issue
+			WHERE workspace_id = $1 AND project_id = ANY($2::uuid[]) AND status = $3
+			  AND ($4::uuid[] IS NULL OR id = ANY($4::uuid[]))
+			LIMIT 1`, wsUUID, projectIDs, req.StatusKey, pendingIDs).Scan(&issueID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if hold := guard.check(issueID, category); hold != nil {
+			return hold
+		}
+	}
+	return nil
+}
+
+func writeLocalWorkflowRemapHold(w http.ResponseWriter, err error) bool {
+	var hold *localWorkflowFinishHold
+	if !errors.As(err, &hold) {
+		return false
+	}
+	writeErrorCode(w, http.StatusConflict, hold.code, hold.message)
+	return true
+}
+
 // remapIssues applies a validated mapping inside the caller's transaction.
 // An issue it moves into a done or closed status ends its wakeups, as any
 // status write does; the returned runs are for the caller's post-commit
 // broadcast.
-func remapIssues(ctx context.Context, qtx *db.Queries, wsUUID pgtype.UUID, projectIDs []pgtype.UUID, plan workflowMappingPlan, mapping map[string]string) ([]db.Issue, []db.AgentTaskQueue, error) {
+func remapIssues(ctx context.Context, qtx *db.Queries, wsUUID pgtype.UUID, projectIDs []pgtype.UUID, plan workflowMappingPlan, mapping map[string]string, catalog map[string]issueworkflow.CatalogEntry, guard *localWorkflowFinishGuard) ([]db.Issue, []db.AgentTaskQueue, error) {
 	var changed []db.Issue
 	var cancelled []db.AgentTaskQueue
 	for _, req := range plan.Required {
@@ -643,13 +691,18 @@ func remapIssues(ctx context.Context, qtx *db.Queries, wsUUID pgtype.UUID, proje
 			return nil, nil, err
 		}
 		for _, issue := range rows {
-			stopped, err := service.StopClosedIssueWakeups(ctx, qtx, issue)
-			if err != nil {
-				return nil, nil, err
+			if hold := guard.check(issue.ID, catalog[issue.Status].Category); hold != nil {
+				return nil, nil, hold
 			}
-			cancelled = append(cancelled, stopped...)
 		}
 		changed = append(changed, rows...)
+	}
+	for _, issue := range changed {
+		stopped, err := service.StopClosedIssueWakeups(ctx, qtx, issue)
+		if err != nil {
+			return nil, nil, err
+		}
+		cancelled = append(cancelled, stopped...)
 	}
 	return changed, cancelled, nil
 }
@@ -781,6 +834,14 @@ func (h *Handler) UpdateIssueWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"dry_run": true, "plan": plan})
 		return
 	}
+	finishGuard := h.newLocalWorkflowFinishGuard(wsUUID)
+	if err := checkLocalWorkflowRemap(ctx, tx, wsUUID, projectIDs, plan, req.StatusMapping, catalog, finishGuard); err != nil {
+		if !writeLocalWorkflowRemapHold(w, err) {
+			slog.Warn("UpdateIssueWorkflow completion check failed", append(logger.RequestAttrs(r), "error", err)...)
+			writeError(w, http.StatusInternalServerError, "failed to check affected issue statuses")
+		}
+		return
+	}
 	raw, err := issueworkflow.EncodeSteps(steps)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save workflow")
@@ -803,8 +864,11 @@ func (h *Handler) UpdateIssueWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to save workflow")
 		return
 	}
-	changed, cancelledWakeups, err := remapIssues(ctx, qtx, wsUUID, projectIDs, plan, req.StatusMapping)
+	changed, cancelledWakeups, err := remapIssues(ctx, qtx, wsUUID, projectIDs, plan, req.StatusMapping, catalog, finishGuard)
 	if err != nil {
+		if writeLocalWorkflowRemapHold(w, err) {
+			return
+		}
 		slog.Warn("UpdateIssueWorkflow remap failed", append(logger.RequestAttrs(r), "error", err)...)
 		writeError(w, http.StatusInternalServerError, "failed to move issues to the new statuses")
 		return
@@ -1054,13 +1118,24 @@ func (h *Handler) SetProjectWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeMappingRequired(w, plan, msg)
 		return
 	}
+	finishGuard := h.newLocalWorkflowFinishGuard(wsUUID)
+	if err := checkLocalWorkflowRemap(ctx, tx, wsUUID, []pgtype.UUID{project.ID}, plan, req.StatusMapping, catalog, finishGuard); err != nil {
+		if !writeLocalWorkflowRemapHold(w, err) {
+			slog.Warn("SetProjectWorkflow completion check failed", append(logger.RequestAttrs(r), "error", err)...)
+			writeError(w, http.StatusInternalServerError, "failed to check affected issue statuses")
+		}
+		return
+	}
 	updated, err := qtx.SetProjectWorkflow(ctx, db.SetProjectWorkflowParams{ID: project.ID, WorkspaceID: wsUUID, WorkflowID: targetID})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to change workflow")
 		return
 	}
-	changed, cancelledWakeups, err := remapIssues(ctx, qtx, wsUUID, []pgtype.UUID{project.ID}, plan, req.StatusMapping)
+	changed, cancelledWakeups, err := remapIssues(ctx, qtx, wsUUID, []pgtype.UUID{project.ID}, plan, req.StatusMapping, catalog, finishGuard)
 	if err != nil {
+		if writeLocalWorkflowRemapHold(w, err) {
+			return
+		}
 		slog.Warn("SetProjectWorkflow remap failed", append(logger.RequestAttrs(r), "error", err)...)
 		writeError(w, http.StatusInternalServerError, "failed to move issues to the new statuses")
 		return

@@ -77,6 +77,10 @@ type Config struct {
 	AllowSignup         bool
 	AllowedEmails       []string
 	AllowedEmailDomains []string
+	// LocalWorkflowFile and LocalWorkflowWorkspaceID scope the operator's ledger
+	// projection and the native issue completion guard.
+	LocalWorkflowFile        string
+	LocalWorkflowWorkspaceID string
 	// DisableWorkspaceCreation, when true, makes POST /api/workspaces return
 	// 403 for every caller. There is no role/owner exception because the repo
 	// has no platform-admin concept; operators bootstrap the workspace with

@@ -261,12 +261,20 @@ func (h *Handler) maybeAutoCompleteIssue(ctx context.Context, workspaceID, issue
 		slog.Warn("pr auto-complete: load workspace failed", "err", err, "workspace_id", uuidToString(workspaceID))
 		return
 	}
+	if resolver == nil {
+		resolver = issuestatus.NewResolver(issue.WorkspaceID)
+	}
 	d, err := h.decidePRAutoComplete(ctx, ws, issue, resolver)
 	if err != nil {
 		slog.Warn("pr auto-complete: decision failed", "err", err, "issue_id", uuidToString(issueID))
 		return
 	}
 	if d.State != prAutoCompleteAllMerged {
+		return
+	}
+	finishGuard := h.newLocalWorkflowFinishGuard(workspaceID)
+	if hold := h.checkLocalWorkflowStatus(ctx, finishGuard, resolver, issue, d.Target); hold != nil {
+		slog.Info("pr auto-complete: local workflow prevented completion", "issue_id", uuidToString(issueID), "reason", hold.code)
 		return
 	}
 

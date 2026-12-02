@@ -3,7 +3,10 @@
 import { Suspense } from "react";
 import { IssuesPage } from "@multica/views/issues/components";
 import { ErrorBoundary } from "@multica/ui/components/common/error-boundary";
+import { LocalWorkflowPanel } from "@/features/local-workflow/local-workflow-panel";
 import { useIssueViewUrlSync } from "../../../../platform/use-issue-view-url-sync";
+
+const localWorkflowEnabled = process.env.NEXT_PUBLIC_MULTICA_LOCAL_WORKFLOW === "1";
 
 function IssueViewUrlSync() {
   // useSearchParams requires a Suspense boundary in the app router.
@@ -17,7 +20,7 @@ export default function Page() {
       <Suspense fallback={null}>
         <IssueViewUrlSync />
       </Suspense>
-      <IssuesPage />
+      <IssuesPage afterHeader={localWorkflowEnabled ? <LocalWorkflowPanel /> : undefined} />
     </ErrorBoundary>
   );
 }

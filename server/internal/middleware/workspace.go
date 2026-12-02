@@ -167,6 +167,27 @@ func RequireWorkspaceMember(queries *db.Queries) func(http.Handler) http.Handler
 	return buildMiddleware(queries, resolveWorkspaceUUID(queries), nil)
 }
 
+// RequireWorkspaceMemberForID limits the normal workspace membership check to
+// one operator-configured workspace. A missing or mismatched scope returns 404.
+func RequireWorkspaceMemberForID(queries *db.Queries, configuredID string) func(http.Handler) http.Handler {
+	id, err := util.ParseUUID(configuredID)
+	valid := err == nil && id.Bytes != [16]byte{} && util.UUIDToString(id) == configuredID
+	resolve := resolveWorkspaceUUID(queries)
+	return buildMiddleware(queries, func(r *http.Request) (string, error) {
+		if !valid {
+			return "", errWorkspaceNotFound
+		}
+		workspaceID, err := resolve(r)
+		if err != nil || workspaceID != configuredID {
+			return "", errWorkspaceNotFound
+		}
+		if _, err := queries.GetWorkspace(r.Context(), id); err != nil {
+			return "", errWorkspaceNotFound
+		}
+		return workspaceID, nil
+	}, nil)
+}
+
 // RequireWorkspaceRole is like RequireWorkspaceMember but additionally checks
 // that the member has one of the specified roles.
 func RequireWorkspaceRole(queries *db.Queries, roles ...string) func(http.Handler) http.Handler {
